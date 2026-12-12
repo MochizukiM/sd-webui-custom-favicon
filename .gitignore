@@ -1,0 +1,7 @@
+# 生成的图标文件不入库
+assets/*
+!assets/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
