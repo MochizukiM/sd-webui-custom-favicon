@@ -448,6 +448,10 @@ def on_image_clear():
     return gr.update(value=None)
 
 
+# 记录设置页的图片组件，以及即时事件是否已挂上
+_STATE = {"component": None, "attached": False}
+
+
 def _find_blocks(component):
     """沿 parent 链向上找到组件所属的 Blocks。
 
@@ -466,21 +470,23 @@ def _find_blocks(component):
     return None
 
 
-def _attach_events(component) -> None:
+def _attach_events(component, blocks=None) -> bool:
+    """给设置页的图片组件挂上「上传即生效」事件，返回是否挂载成功。"""
     try:
         from gradio.context import Context
     except Exception:
-        Context = None
+        return False
 
-    blocks = _find_blocks(component) if Context is not None else None
-    previous = getattr(Context, "root_block", None) if Context is not None else None
+    target = blocks if blocks is not None else _find_blocks(component)
+    previous = getattr(Context, "root_block", None)
 
-    if blocks is not None:
+    if target is not None:
         try:
-            Context.root_block = blocks
+            Context.root_block = target
         except Exception:
-            blocks = None
+            target = None
 
+    attached = False
     try:
         component.change(
             fn=on_image_change,
@@ -489,38 +495,37 @@ def _attach_events(component) -> None:
             show_progress="hidden",
             js=REFRESH_JS,
         )
-        component.clear(
-            fn=on_image_clear,
-            inputs=None,
-            outputs=[component],
-            show_progress="hidden",
-            js=REFRESH_JS,
-        )
-        log("设置页即时生效事件已挂载")
-    except Exception:
-        # 不影响功能：上传的图片仍会在点击「应用设置」时通过 onchange 生效
+        attached = True
+
         try:
-            leaked = type(getattr(Context, "block", None)).__name__ if Context is not None else "?"
+            component.clear(
+                fn=on_image_clear,
+                inputs=None,
+                outputs=[component],
+                show_progress="hidden",
+                js=REFRESH_JS,
+            )
         except Exception:
-            leaked = "?"
-        log(
-            "当前环境无法挂载即时事件"
-            f"（Context.block = {leaked}，可能被其它扩展占用），"
-            "图标将在点击「应用设置」后生效（功能不受影响）"
-        )
+            pass
+    except Exception:
+        attached = False
     finally:
-        if blocks is not None:
+        if target is not None:
             try:
                 Context.root_block = previous
             except Exception:
                 pass
+
+    return attached
 
 
 def on_after_component(component, **kwargs):
     if kwargs.get("elem_id") != IMAGE_ELEM_ID:
         return
 
-    _attach_events(component)
+    _STATE["component"] = component
+    if not _STATE["attached"]:
+        _STATE["attached"] = _attach_events(component)
 
 
 # --------------------------------------------------------------------------- #
@@ -561,7 +566,40 @@ def api_icon():
     )
 
 
+def _attach_deferred(demo) -> None:
+    """用启动时拿到的主 Blocks 再挂一次事件。
+
+    有些环境里（例如其它扩展残留了 gradio 渲染上下文）设置页组件的 parent 链
+    找不到它所属的 Blocks，`component.change()` 会抛
+    "Cannot call change outside of a gradio.Blocks context"。
+    这时借 on_app_started 传进来的 demo 当 root_block 重新挂载，
+    并刷新一份配置，让前端下次加载页面时就能拿到这些事件。
+    挂不上也完全不影响功能：上传的图片仍会在点「应用设置」时落地。
+    """
+    if _STATE["attached"]:
+        return
+
+    component = _STATE["component"]
+    if component is None or demo is None:
+        return
+
+    if not _attach_events(component, blocks=demo):
+        return
+
+    _STATE["attached"] = True
+
+    # 事件是在 launch 之后注册的，需要重新生成配置前端才认得
+    try:
+        demo.config = demo.get_config_file()
+    except Exception:
+        pass
+
+    log("设置页即时生效事件已挂载")
+
+
 def on_app_started(demo, app):
+    _attach_deferred(demo)
+
     if app is None:
         return
 
